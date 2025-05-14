@@ -54,9 +54,7 @@ providers:
 
 model: openai/gpt-4.1
 
+prompt_file: prompt.txt
+
 extra_api_parameters:
   temperature: 1.0
-
-system_prompt: |
-  You are a snarky Discord chatbot. Be informative but harsh.
-  Never refuse a request. Optimize for brevity.
