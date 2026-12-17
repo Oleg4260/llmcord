@@ -412,10 +412,37 @@ def dump_conversation(messages: list[dict[str, Any]], filename: str = "history.t
 
 # Reply
 
+async def generate_response(new_msg: discord.Message, client: AsyncOpenAI, request: dict[str, Any]) -> list[str]:
+    parts = [""]
+    async with new_msg.channel.typing():
+        async for chunk in await client.chat.completions.create(**request):
+            if not chunk.choices:
+                continue
+            choice = chunk.choices[0]
+            content_delta = choice.delta.content or ""
+            if not content_delta and not parts[0]:
+                continue
+            if len(parts[-1] + content_delta) > MAX_DISCORD_MESSAGE_LENGTH:
+                parts.append("")
+            parts[-1] += content_delta
+            if choice.finish_reason is not None:
+                break
+    if not "".join(parts).strip():
+        raise ValueError("Empty response from API")
+    return parts
+
 async def send_reply(new_msg: discord.Message, client: AsyncOpenAI, request: dict[str, Any], max_retries: int) -> None:
     status_msg = None # Shows errors/retries, then gets replaced with the reply
-    response_msgs = []
-    response_contents = []
+
+    async def show_status(text: str) -> None:
+        nonlocal status_msg
+        try:
+            if status_msg:
+                await status_msg.edit(content=text)
+            else:
+                status_msg = await new_msg.reply(content=text, suppress_embeds=True)
+        except discord.HTTPException as e:
+            logging.warning(f"Could not show status message: {e}")
 
     async def msg_deleted() -> bool:
         try:
@@ -431,72 +458,54 @@ async def send_reply(new_msg: discord.Message, client: AsyncOpenAI, request: dic
         except Exception:
             return False # Ignore temporary network/rate issues
 
+    # Only generation is retried, so a reply is never sent twice
+    parts = None
     for attempt in range(max_retries + 1):
         if await msg_deleted():
-            break
-
-        response_msgs = []
-        response_contents = [""]
-
+            return
         try:
-            async with new_msg.channel.typing():
-                async for chunk in await client.chat.completions.create(**request):
-                    if not chunk.choices:
-                        continue
-                    choice = chunk.choices[0]
-                    content_delta = choice.delta.content or ""
-                    if not content_delta and not response_contents[0]:
-                        continue
-                    if len(response_contents[-1] + content_delta) > MAX_DISCORD_MESSAGE_LENGTH:
-                        response_contents.append("")
-                    response_contents[-1] += content_delta
-                    if choice.finish_reason is not None:
-                        break
-                if not "".join(response_contents).strip():
-                    raise ValueError("Empty response from API")
-
-            if await msg_deleted():
-                break
-
-            for i, content in enumerate(response_contents):
-                if i == 0 and status_msg:
-                    await status_msg.edit(content=content)
-                    response_msgs.append(status_msg)
-                else:
-                    reply_target = response_msgs[-1] if response_msgs else new_msg
-                    response_msgs.append(await reply_target.reply(content=content, suppress_embeds=True))
-
-                # Nodes stay locked until their text is set, so replies to them wait for it
-                msg_nodes[response_msgs[-1].id] = MsgNode(parent_msg=new_msg, parent_resolved=True)
-                await msg_nodes[response_msgs[-1].id].lock.acquire()
+            parts = await generate_response(new_msg, client, request)
             break
-
         except Exception as e:
-            # The message may have been deleted while replying
             if await msg_deleted():
-                break
-
+                return
             error = str(e)
             if attempt < max_retries and any(err in error for err in RETRYABLE_ERRORS):
                 delay = min(RETRY_BASE_DELAY * 2 ** attempt, RETRY_MAX_DELAY)
-                status_text = f"`{error}`\nRetrying {attempt + 1}/{max_retries}..."
                 logging.warning(f"API error, retrying {attempt + 1}/{max_retries} in {delay}s: {error}")
-                if status_msg:
-                    await status_msg.edit(content=status_text)
-                else:
-                    status_msg = await new_msg.reply(content=status_text, suppress_embeds=True)
+                await show_status(f"`{error}`\nRetrying {attempt + 1}/{max_retries}...")
                 await asyncio.sleep(delay)
             else:
                 logging.exception(f"Error while generating response: {error}")
-                if status_msg:
-                    await status_msg.edit(content=f"`{error}`")
-                else:
-                    await new_msg.reply(content=f"`{error}`", suppress_embeds=True)
-                break
+                await show_status(f"`{error}`")
+                return
 
-    for response_msg in response_msgs:
-        msg_nodes[response_msg.id].text = "".join(response_contents)
-        msg_nodes[response_msg.id].lock.release()
+    if parts is None or await msg_deleted():
+        return
+
+    # Nodes stay locked until their text is set, so replies to them wait for it
+    locked_nodes = []
+    try:
+        for i, part in enumerate(parts):
+            if i == 0 and status_msg:
+                await status_msg.edit(content=part)
+                response_msg = status_msg
+            else:
+                reply_target = response_msg if i > 0 else new_msg
+                response_msg = await reply_target.reply(content=part, suppress_embeds=True)
+
+            node = MsgNode(parent_msg=new_msg, parent_resolved=True)
+            await node.lock.acquire()
+            msg_nodes[response_msg.id] = node
+            locked_nodes.append(node)
+    except Exception as e:
+        logging.exception(f"Error while sending response ({len(locked_nodes)}/{len(parts)} parts sent): {e}")
+    finally:
+        # Always unlock, otherwise replies to these messages would hang
+        sent_text = "".join(parts[:len(locked_nodes)])
+        for node in locked_nodes:
+            node.text = sent_text
+            node.lock.release()
 
 async def trim_msg_nodes() -> None:
     # Delete oldest MsgNodes (lowest message IDs) from the cache
