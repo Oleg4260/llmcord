@@ -12,7 +12,7 @@ from discord.ui import LayoutView, TextDisplay
 import httpx
 from openai import AsyncOpenAI
 import yaml
-import dokuwiki as wiki
+from wiki import Wiki
 
 logging.basicConfig(
     level=logging.INFO,
@@ -36,16 +36,9 @@ curr_model = next(iter(config["models"]))
 
 msg_nodes = {}
 last_task_time = 0
-wiki_pages = []
 history_settings = {}
 
-async def fetch_wiki():
-    global wiki_pages
-    try:
-        wiki_pages = await wiki.download_all_pages(config["wiki_url"],config["wiki_token"])
-        logging.info(f"Wiki fetched successfully, {len(wiki_pages)} pages loaded.")
-    except Exception as e:
-        logging.error(f"Could not fetch wiki pages: {e}")
+wiki = Wiki()
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -119,16 +112,17 @@ async def on_ready() -> None:
 @discord_bot.event
 async def on_message(new_msg) -> None:
 
-    global msg_nodes, last_task_time, wiki_pages, history_settings
+    global msg_nodes, last_task_time, history_settings
 
     config = await asyncio.to_thread(get_config)
 
     with open(config["prompt_file"], "r") as f:
         system_prompt = f.read()
 
-    if new_msg.author.id == config["webhook_id"] and config.get("use_wiki", False):
+    # The wiki's webhook posts when a page changes
+    if Wiki.enabled(config) and new_msg.author.id == config.get("webhook_id"):
         logging.info("Webhook message received, refreshing wiki cache")
-        await fetch_wiki()
+        wiki.request_refresh(config)
 
     is_dm = new_msg.channel.type == discord.ChannelType.private
 
@@ -365,8 +359,8 @@ async def on_message(new_msg) -> None:
     else:
         system_prompt_extras.append(f"You are currently in a DM channel with user {new_msg.author.name}.")
     # Add content from wiki
-    if wiki_pages:
-        system_prompt_extras.append(f"Wiki pages: {wiki_pages}")
+    if pages := await wiki.get_pages(config): # Waits if the wiki is loading
+        system_prompt_extras.append(f"Wiki pages: {pages}")
     
     full_system_prompt = "\n".join([system_prompt] + system_prompt_extras)
     messages.append(dict(role="system", content=full_system_prompt))
@@ -493,8 +487,8 @@ async def on_message(new_msg) -> None:
                 msg_nodes.pop(msg_id, None)
 
 async def main() -> None:
-    if config.get("use_wiki", False):
-        await fetch_wiki()
+    if Wiki.enabled(config):
+        wiki.request_refresh(config) # Loads in the background
 
     await discord_bot.start(config["bot_token"])
 
