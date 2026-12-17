@@ -4,21 +4,23 @@ from dataclasses import dataclass, field
 import datetime as dt
 from zoneinfo import ZoneInfo
 import logging
+import os
 from typing import Any, Literal, Optional
 import discord
 from discord.app_commands import Choice
 from discord.ext import commands
+from dotenv import load_dotenv
 import httpx
 from openai import AsyncOpenAI
 import yaml
 from wiki import Wiki
 
+load_dotenv()
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s: %(message)s",
 )
-
-VISION_MODEL_TAGS = ("claude", "gemini", "gemma", "gpt-4", "gpt-5", "grok-4", "llama", "llava", "mistral", "o3", "o4", "vision", "vl")
 
 MAX_MESSAGE_NODES = 1000
 MAX_DISCORD_MESSAGE_LENGTH = 2000
@@ -35,9 +37,15 @@ RETRY_MAX_DELAY = 10
 HISTORY_END_NOTE = "Channel history ends here. Current conversation (reply chain) starts from the next message. Do not refer to any previous topics unless the user does. Revert behaviour to defaults defined in the system prompt."
 HISTORY_START_NOTE = "Channel history starts here. Below are the latest messages in the channel. Ignore them unless the user directly refers to them."
 
+def resolve_env(node: Any) -> Any:
+    # "<setting>_env: VARIABLE" reads the setting from an environment variable
+    if isinstance(node, dict):
+        return {key.removesuffix("_env"): os.environ.get(value) if key.endswith("_env") else resolve_env(value) for key, value in node.items()}
+    return node
+
 def get_config(filename: str = "config.yaml") -> dict[str, Any]:
     with open(filename, encoding="utf-8") as file:
-        return yaml.safe_load(file)
+        return resolve_env(yaml.safe_load(file))
 
 config = get_config()
 curr_model = next(iter(config["models"]))
@@ -110,7 +118,7 @@ def get_openai_client(base_url: str, api_key: str) -> AsyncOpenAI:
     return openai_clients[base_url, api_key]
 
 def get_llm(config: dict[str, Any], model_name: str) -> tuple[AsyncOpenAI, dict[str, Any]]:
-    provider, model = model_name.removesuffix(":vision").split("/", 1)
+    provider, model = model_name.split("/", 1)
     provider_config = config["providers"][provider]
     model_parameters = config["models"].get(model_name) or {}
 
@@ -124,16 +132,12 @@ def get_llm(config: dict[str, Any], model_name: str) -> tuple[AsyncOpenAI, dict[
     )
     return client, request
 
-def accepts_images(model_name: str) -> bool:
-    return any(tag in model_name.lower() for tag in VISION_MODEL_TAGS)
-
-
 # Conversation
 
 class Conversation:
     """Reply chain of a message, plus channel history if enabled. In threads, nothing outside the thread is loaded except the chain the thread was started from."""
 
-    def __init__(self, new_msg: discord.Message, config: dict[str, Any], accept_images: bool, history_enabled: bool):
+    def __init__(self, new_msg: discord.Message, config: dict[str, Any], history_enabled: bool):
         self.new_msg = new_msg
         self.channel = new_msg.channel
         self.is_dm = self.channel.type == discord.ChannelType.private
@@ -143,7 +147,7 @@ class Conversation:
         self.timezone = ZoneInfo(config["timezone"])
         self.max_text = config.get("max_text", 100000)
         self.max_messages = config.get("max_messages", 25)
-        self.images_left = config.get("max_images", 5) if accept_images else 0 # Shared by the whole conversation
+        self.images_left = config.get("max_images", 5) # Shared by the whole conversation
 
         self.messages: list[dict[str, Any]] = [] # Newest first, reversed in build()
         self.included_ids: set[int] = set()
@@ -581,7 +585,7 @@ async def on_message(new_msg: discord.Message) -> None:
     client, request = get_llm(config, model_name)
     history_enabled = config.get("read_history", False) and not is_dm and history_settings.get(new_msg.author.id, True)
 
-    conversation = await Conversation(new_msg, config, accepts_images(model_name), history_enabled).build()
+    conversation = await Conversation(new_msg, config, history_enabled).build()
     logging.info(f"Message received (username/ID: {new_msg.author.name}/{new_msg.author.id}, attachments: {len(new_msg.attachments)}, conversation length: {len(conversation)}):\n{new_msg.content}")
 
     system_prompt = await build_system_prompt(new_msg, config, history_enabled)
