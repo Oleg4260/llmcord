@@ -59,7 +59,8 @@ httpx_client = httpx.AsyncClient()
 @dataclass
 class MsgNode:
     text: Optional[str] = None
-    images: list[dict[str, Any]] = field(default_factory=list)
+    images: list[dict[str, Any]] = field(default_factory=list) # Downloaded images, matching the start of image_attachments
+    image_attachments: list[discord.Attachment] = field(default_factory=list)
 
     role: Literal["user", "assistant"] = "assistant"
     user_id: Optional[int] = None
@@ -179,7 +180,6 @@ async def on_message(new_msg) -> None:
     max_images = config.get("max_images", 5) if accept_images else 0
     max_messages = config.get("max_messages", 25)
 
-    attachment_whitelist = ("text", "image") if accept_images else ("text")
 
     timezone = ZoneInfo(config["timezone"])
 
@@ -202,29 +202,19 @@ async def on_message(new_msg) -> None:
                 cleaned_content = msg.content.removeprefix(discord_bot.user.mention).lstrip() if is_dm else msg.content # Remove bot mention if in DM
                 formatted_message = await make_message_prefix(msg_date_local, msg.author) + cleaned_content
                 
-                attachments = []
-                for att in msg.attachments:
-                    if att.content_type and any(att.content_type.startswith(x) for x in attachment_whitelist):
-                        if not att.content_type.startswith("image") or len([a for a in attachments if a.content_type.startswith("image")]) < max_images:
-                            attachments.append(att)
+                text_attachments = [att for att in msg.attachments if att.content_type and att.content_type.startswith("text")]
+                text_responses = await asyncio.gather(*[httpx_client.get(att.url) for att in text_attachments])
 
-                attachment_responses = []
-                if attachments:
-                    attachment_responses = await asyncio.gather(*[httpx_client.get(att.url) for att in attachments])
+                # Images are downloaded later, only if they fit in the conversation's image budget
+                node.image_attachments = [att for att in msg.attachments if att.content_type and att.content_type.startswith("image")]
 
                 node.text = "\n".join(
                     ([formatted_message] if msg.content != discord_bot.user.mention else [])
                     + ["\n".join(filter(None, (embed.title, embed.description, getattr(embed.footer, 'text', None)))) for embed in msg.embeds]
                     + [component.content for component in msg.components if getattr(component, "type", None) == discord.ComponentType.text_display]
                     + [f"[{att.filename}]" for att in msg.attachments]
-                    + [resp.text for att, resp in zip(attachments, attachment_responses) if att.content_type.startswith("text")]
+                    + [resp.text for resp in text_responses]
                 )
-
-                node.images = [
-                    dict(type="image_url", image_url=dict(url=f"data:{att.content_type};base64,{b64encode(resp.content).decode('utf-8')}"))
-                    for att, resp in zip(attachments, attachment_responses)
-                    if att.content_type.startswith("image")
-                ]
 
                 node.role = "assistant" if msg.author == discord_bot.user else "user"
                 node.user_id = msg.author.id if node.role == "user" else None
@@ -264,8 +254,24 @@ async def on_message(new_msg) -> None:
                 except (discord.NotFound, discord.HTTPException) as e:
                     logging.exception(f"Error fetching parent message: {e}")
 
-            if node.images and max_images > 0:
-                content = ([dict(type="text", text=(node.text[:max_text] if node.text else ""))] if (node.text and node.text[:max_text]) else []) + node.images[:max_images]
+            # Messages are formatted newest to oldest, so a shared budget keeps only the latest max_images images
+            nonlocal images_left
+            # Download only the images that fit in the remaining budget (kept in the node for later replies)
+            missing = node.image_attachments[len(node.images):images_left]
+            if missing:
+                responses = await asyncio.gather(*[httpx_client.get(att.url) for att in missing], return_exceptions=True)
+                for att, resp in zip(missing, responses):
+                    if isinstance(resp, httpx.Response) and resp.is_success:
+                        node.images.append(dict(type="image_url", image_url=dict(url=f"data:{att.content_type};base64,{b64encode(resp.content).decode('utf-8')}")))
+                    else:
+                        logging.warning(f"Could not download image {att.filename}: {resp}")
+                        node.image_attachments.remove(att) # Don't retry, and keep images matching image_attachments
+
+            images = node.images[:images_left]
+            images_left -= len(images)
+
+            if images:
+                content = ([dict(type="text", text=node.text[:max_text])] if node.text else []) + images
             else:
                 content = node.text[:max_text] if node.text else ""
 
@@ -281,6 +287,7 @@ async def on_message(new_msg) -> None:
     history_enabled = config.get("read_history", False) and not is_dm and history_settings.get(new_msg.author.id, True)
     curr_msg = new_msg
     oldest_chain_msg = None
+    images_left = max_images
 
     # Add bot message prefix to prevent the model from hallucinating that the bot is a human user or generating the prefix in the reply
     messages.append(dict(role="assistant", content=await make_message_prefix(dt.datetime.now(timezone), discord_bot.user)))
