@@ -590,7 +590,7 @@ async def on_message(new_msg: discord.Message) -> None:
 
     system_prompt = await build_system_prompt(new_msg, config, history_enabled)
     messages = [dict(role="system", content=system_prompt)] + conversation
-    dump_conversation(messages)
+    #dump_conversation(messages)
 
     max_retries = FREE_MODEL_RETRIES if model_name.endswith(":free") else 0
     await send_reply(new_msg, client, request | dict(messages=messages), max_retries)
