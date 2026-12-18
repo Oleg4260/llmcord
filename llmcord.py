@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 import httpx
 from openai import AsyncOpenAI
 import yaml
+from splitting import split_message
 from wiki import Wiki
 
 load_dotenv()
@@ -435,23 +436,18 @@ def dump_conversation(messages: list[dict[str, Any]], filename: str = "history.t
 # Reply
 
 async def generate_response(new_msg: discord.Message, client: AsyncOpenAI, request: dict[str, Any]) -> list[str]:
-    parts = [""]
+    response = ""
     async with new_msg.channel.typing():
         async for chunk in await client.chat.completions.create(**request):
             if not chunk.choices:
                 continue
             choice = chunk.choices[0]
-            content_delta = choice.delta.content or ""
-            if not content_delta and not parts[0]:
-                continue
-            if len(parts[-1] + content_delta) > MAX_DISCORD_MESSAGE_LENGTH:
-                parts.append("")
-            parts[-1] += content_delta
+            response += choice.delta.content or ""
             if choice.finish_reason is not None:
                 break
-    if not "".join(parts).strip():
+    if not response.strip():
         raise ValueError("Empty response from API")
-    return parts
+    return split_message(response, MAX_DISCORD_MESSAGE_LENGTH)
 
 async def send_reply(new_msg: discord.Message, client: AsyncOpenAI, request: dict[str, Any], max_retries: int) -> None:
     status_msg = None # Shows errors/retries, then gets replaced with the reply
@@ -524,7 +520,7 @@ async def send_reply(new_msg: discord.Message, client: AsyncOpenAI, request: dic
         logging.exception(f"Error while sending response ({len(locked_nodes)}/{len(parts)} parts sent): {e}")
     finally:
         # Always unlock, otherwise replies to these messages would hang
-        sent_text = "".join(parts[:len(locked_nodes)])
+        sent_text = "\n".join(parts[:len(locked_nodes)])
         for node in locked_nodes:
             node.text = sent_text
             node.lock.release()
