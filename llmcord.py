@@ -76,6 +76,8 @@ class MsgNode:
     parent_msg: Optional[discord.Message] = None
     parent_resolved: bool = False
 
+    edited_msg: Optional[discord.Message] = None # Newest version, if edited after it was cached
+
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -226,7 +228,7 @@ class Conversation:
 
         async with node.lock:
             if node.text is None:
-                await self._load_node(msg, node)
+                await self._load_node(node.edited_msg or msg, node)
 
             # Download only the images that still fit in the budget
             missing = node.image_attachments[len(node.images):self.images_left]
@@ -255,7 +257,7 @@ class Conversation:
         formatted_message = message_prefix(msg_date_local, msg.author) + cleaned_content
 
         text_attachments = [att for att in msg.attachments if att.content_type and att.content_type.startswith("text")]
-        text_responses = await asyncio.gather(*[httpx_client.get(att.url) for att in text_attachments])
+        text_contents = await asyncio.gather(*[self._download_text(att) for att in text_attachments])
 
         # Images are downloaded later in _format_message()
         node.image_attachments = [att for att in msg.attachments if att.content_type and att.content_type.startswith("image")]
@@ -265,18 +267,34 @@ class Conversation:
             + ["\n".join(filter(None, (embed.title, embed.description, getattr(embed.footer, 'text', None)))) for embed in msg.embeds]
             + [component.content for component in msg.components if getattr(component, "type", None) == discord.ComponentType.text_display]
             + [f"[{att.filename}]" for att in msg.attachments]
-            + [resp.text for resp in text_responses]
+            + [text for text in text_contents if text]
         )
 
         node.role = "assistant" if msg.author == discord_bot.user else "user"
         node.user_id = msg.author.id if node.role == "user" else None
+
+    async def _download_text(self, att: discord.Attachment) -> Optional[str]:
+        # Only the first max_text characters are used, so big files are only partly downloaded
+        max_bytes = self.max_text * 4 # UTF-8 characters are up to 4 bytes
+        try:
+            async with httpx_client.stream("GET", att.url) as resp:
+                resp.raise_for_status()
+                data = bytearray()
+                async for chunk in resp.aiter_bytes():
+                    data += chunk
+                    if len(data) >= max_bytes:
+                        break
+                return data[:max_bytes].decode(resp.encoding or "utf-8", errors="replace")
+        except Exception as e:
+            logging.warning(f"Could not download attachment {att.filename}: {e!r}")
+            return None
 
     async def _get_parent(self, msg: discord.Message) -> Optional[discord.Message]:
         node = msg_nodes.setdefault(msg.id, MsgNode())
         async with node.lock:
             if not node.parent_resolved:
                 try:
-                    node.parent_msg = await self._find_parent(msg)
+                    node.parent_msg = await self._find_parent(node.edited_msg or msg)
                 except discord.HTTPException as e:
                     logging.warning(f"Could not fetch parent of message {msg.id}: {e}")
                 node.parent_resolved = True
@@ -526,6 +544,7 @@ async def history_command(interaction: discord.Interaction) -> None:
     user = interaction.user
 
     await interaction.response.defer(ephemeral=True)
+    config = await asyncio.to_thread(get_config)
     if not config.get("read_history", False):
         await interaction.followup.send("Channel history is disabled in the configuration.", ephemeral=True)
         return
@@ -536,6 +555,7 @@ async def history_command(interaction: discord.Interaction) -> None:
 @discord_bot.tree.command(name="model", description="View or switch the current model")
 async def model_command(interaction: discord.Interaction, model: str) -> None:
     global curr_model
+    config = await asyncio.to_thread(get_config)
 
     if model == curr_model:
         output = f"Current model: `{curr_model}`"
@@ -550,10 +570,7 @@ async def model_command(interaction: discord.Interaction, model: str) -> None:
 
 @model_command.autocomplete("model")
 async def model_autocomplete(interaction: discord.Interaction, curr_str: str) -> list[Choice[str]]:
-    global config
-
-    if curr_str == "":
-        config = await asyncio.to_thread(get_config)
+    config = await asyncio.to_thread(get_config)
 
     choices = [Choice(name=f"◉ {curr_model} (current)", value=curr_model)] if curr_str.lower() in curr_model.lower() else []
     choices += [Choice(name=f"○ {model}", value=model) for model in config["models"] if model != curr_model and curr_str.lower() in model.lower()]
@@ -565,6 +582,12 @@ async def on_ready() -> None:
     logging.info(f"Logged in as {discord_bot.user}.")
     if await discord_bot.tree.sync():
         logging.info("Commands synced.")
+
+@discord_bot.event
+async def on_raw_message_edit(payload: discord.RawMessageUpdateEvent) -> None:
+    # Reset the cached message, so it gets reloaded with the new content. The bot only edits its own messages while sending them.
+    if payload.message_id in msg_nodes and payload.message.author != discord_bot.user:
+        msg_nodes[payload.message_id] = MsgNode(edited_msg=payload.message)
 
 @discord_bot.event
 async def on_message(new_msg: discord.Message) -> None:
@@ -586,7 +609,7 @@ async def on_message(new_msg: discord.Message) -> None:
     history_enabled = config.get("read_history", False) and not is_dm and history_settings.get(new_msg.author.id, True)
 
     conversation = await Conversation(new_msg, config, history_enabled).build()
-    logging.info(f"Message received (username/ID: {new_msg.author.name}/{new_msg.author.id}, attachments: {len(new_msg.attachments)}, conversation length: {len(conversation)}):\n{new_msg.content}")
+    logging.info(f"Message received (username/ID: {new_msg.author.name}/{new_msg.author.id}, attachments: {len(new_msg.attachments)}, conversation length: {len(conversation) - 1}):\n{new_msg.content}")
 
     system_prompt = await build_system_prompt(new_msg, config, history_enabled)
     messages = [dict(role="system", content=system_prompt)] + conversation
