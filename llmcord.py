@@ -120,10 +120,12 @@ def get_openai_client(base_url: str, api_key: str) -> AsyncOpenAI:
         openai_clients[base_url, api_key] = AsyncOpenAI(base_url=base_url, api_key=api_key)
     return openai_clients[base_url, api_key]
 
-def get_llm(config: dict[str, Any], model_name: str) -> tuple[AsyncOpenAI, dict[str, Any]]:
+def get_llm(config: dict[str, Any], model_name: str) -> tuple[AsyncOpenAI, dict[str, Any], bool]:
+    # Returns the client, request parameters and whether the model supports images
     provider, model = model_name.split("/", 1)
     provider_config = config["providers"][provider]
-    model_parameters = config["models"].get(model_name) or {}
+    model_parameters = dict(config["models"].get(model_name) or {})
+    supports_images = bool(model_parameters.pop("images", False)) # Our own setting, not sent to the API
 
     client = get_openai_client(provider_config["base_url"], provider_config.get("api_key", "sk-no-key-required"))
     request = dict(
@@ -133,14 +135,14 @@ def get_llm(config: dict[str, Any], model_name: str) -> tuple[AsyncOpenAI, dict[
         extra_query=provider_config.get("extra_query"),
         extra_body=(provider_config.get("extra_body") or {}) | model_parameters or None,
     )
-    return client, request
+    return client, request, supports_images
 
 # Conversation
 
 class Conversation:
     """Reply chain of a message, plus channel history if enabled. In threads, nothing outside the thread is loaded except the chain the thread was started from."""
 
-    def __init__(self, new_msg: discord.Message, config: dict[str, Any], history_enabled: bool):
+    def __init__(self, new_msg: discord.Message, config: dict[str, Any], history_enabled: bool, supports_images: bool):
         self.new_msg = new_msg
         self.channel = new_msg.channel
         self.is_dm = self.channel.type == discord.ChannelType.private
@@ -150,7 +152,7 @@ class Conversation:
         self.timezone = ZoneInfo(config["timezone"])
         self.max_text = config.get("max_text", 100000)
         self.max_messages = config.get("max_messages", 25)
-        self.images_left = config.get("max_images", 5) # Shared by the whole conversation
+        self.images_left = config.get("max_images", 5) if supports_images else 0 # Shared by the whole conversation
 
         self.messages: list[dict[str, Any]] = [] # Newest first, reversed in build()
         self.included_ids: set[int] = set()
@@ -601,10 +603,10 @@ async def on_message(new_msg: discord.Message) -> None:
         return
 
     model_name = curr_model
-    client, request = get_llm(config, model_name)
+    client, request, supports_images = get_llm(config, model_name)
     history_enabled = config.get("read_history", False) and not is_dm and history_settings.get(new_msg.author.id, True)
 
-    conversation = await Conversation(new_msg, config, history_enabled).build()
+    conversation = await Conversation(new_msg, config, history_enabled, supports_images).build()
     logging.info(f"Message received (username/ID: {new_msg.author.name}/{new_msg.author.id}, attachments: {len(new_msg.attachments)}, conversation length: {len(conversation) - 1}):\n{new_msg.content}")
 
     system_prompt = await build_system_prompt(new_msg, config, history_enabled)
