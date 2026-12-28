@@ -1,5 +1,4 @@
 import asyncio
-from base64 import b64encode
 from dataclasses import dataclass, field
 import datetime as dt
 from zoneinfo import ZoneInfo
@@ -13,6 +12,7 @@ from dotenv import load_dotenv
 import httpx
 from openai import AsyncOpenAI
 import yaml
+from media import MediaCache
 from splitting import split_message
 from wiki import Wiki
 
@@ -24,6 +24,8 @@ logging.basicConfig(
 )
 
 MAX_MESSAGE_NODES = 1000
+MAX_CACHED_IMAGES = 50
+MAX_IMAGE_BYTES = 1024 * 1024 # Bigger images are resized
 MAX_DISCORD_MESSAGE_LENGTH = 2000
 
 # Message types to include from channel history (skips joins, pins, etc.)
@@ -52,6 +54,7 @@ config = get_config()
 curr_model = next(iter(config["models"]))
 
 httpx_client = httpx.AsyncClient()
+media_cache = MediaCache(httpx_client, max_images=MAX_CACHED_IMAGES, max_image_bytes=MAX_IMAGE_BYTES)
 openai_clients: dict[tuple[str, str], AsyncOpenAI] = {}
 msg_nodes = {}
 history_settings = {} # user_id -> history enabled
@@ -68,8 +71,7 @@ discord_bot = commands.Bot(intents=intents, activity=activity, command_prefix=No
 @dataclass
 class MsgNode:
     text: Optional[str] = None
-    images: list[dict[str, Any]] = field(default_factory=list) # Downloaded so far, in image_attachments order
-    image_attachments: list[discord.Attachment] = field(default_factory=list)
+    image_attachments: list[discord.Attachment] = field(default_factory=list) # Downloaded through media_cache when needed
 
     role: Literal["user", "assistant"] = "assistant"
     user_id: Optional[int] = None
@@ -233,18 +235,13 @@ class Conversation:
             if node.text is None:
                 await self._load_node(node.edited_msg or msg, node)
 
-            # Download only the images that still fit in the budget
-            missing = node.image_attachments[len(node.images):self.images_left]
-            if missing:
-                responses = await asyncio.gather(*[httpx_client.get(att.url) for att in missing], return_exceptions=True)
-                for att, resp in zip(missing, responses):
-                    if isinstance(resp, httpx.Response) and resp.is_success:
-                        node.images.append(dict(type="image_url", image_url=dict(url=f"data:{att.content_type};base64,{b64encode(resp.content).decode('utf-8')}")))
-                    else:
-                        logging.warning(f"Could not download image {att.filename}: {resp}")
-                        node.image_attachments.remove(att) # Don't try again
-
-            images = node.images[:self.images_left]
+            # Only the images that still fit in the budget
+            wanted = node.image_attachments[:self.images_left]
+            results = await asyncio.gather(*[media_cache.get(att) for att in wanted])
+            for att, image in zip(wanted, results):
+                if image is None:
+                    node.image_attachments.remove(att) # Don't try again
+            images = [image for image in results if image is not None]
             self.images_left -= len(images)
 
             if images:
